@@ -11,6 +11,15 @@ No está afiliado a WhatsApp ni a Meta. Es un complemento: no sustituye su cifra
 
 ## Uso
 
+Requisitos: Python 3.9 o superior y, opcionalmente, `ffmpeg`. Probado en macOS y Linux; en Windows no se ha
+probado (el comando sería `py app\server.py`).
+
+```bash
+git clone https://github.com/lalbertoeu/quepacha.git
+cd quepacha
+python3 app/server.py
+```
+
 1. Exporta cada chat desde WhatsApp (en el chat: nombre del contacto o ⋮ › Más › **Exportar chat**).
 2. Deja los `.zip` en la carpeta de Quepacha.
 3. `python3 app/server.py` (en macOS, doble clic en `Quepacha.command`) y abre http://127.0.0.1:8377/
@@ -63,7 +72,8 @@ Contactos (en ella: Archivo › Exportar › Exportar vCard) y sustituye a las a
 
 ```bash
 cd docker && cp .env.example .env   # pon la IP o el nombre con el que lo abrirás
-docker compose up -d --build        # los zip van en docker/data/
+mkdir -p data                       # los zip van aquí (docker/data/)
+docker compose up -d --build
 ```
 
 ## Acceso desde fuera de casa
