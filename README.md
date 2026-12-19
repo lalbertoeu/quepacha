@@ -1,7 +1,8 @@
 # Quepacha
 
 Libera espacio de WhatsApp y mantén copias fuera de tu teléfono. Visor local de chats exportados: se ve como
-WhatsApp, funciona en tu navegador, sin conexión y sin dependencias (solo Python 3).
+WhatsApp, funciona en tu navegador, sin dependencias (solo Python 3) y sin conexión (salvo la vista previa
+de enlaces, si la pides).
 
 > **English:** Quepacha is an offline viewer for exported WhatsApp chats. Export a chat from WhatsApp, drop the
 > `.zip` in this folder and run `python3 app/server.py`, then open http://127.0.0.1:8377/. The interface is in
@@ -32,6 +33,15 @@ La pestaña **Multimedia** reúne los archivos de todos los chats. Se filtra por
 otros documentos, stickers, contactos), por chat, por enviados o recibidos y por texto, y se ordena por fecha o tamaño.
 La etiqueta de color indica el chat o grupo de origen (👥); al pulsarla se abre el mensaje. El zip de origen aparece al
 pasar el ratón por la etiqueta o al abrir el archivo. Las miniaturas de vídeo necesitan `ffmpeg`.
+
+La sección **Enlaces** reúne las direcciones enviadas en los chats. Cada una sale una sola vez, con quién la envió,
+en qué chats y cuándo; se puede ordenar por «más compartidos». Se ignoran diferencias como `www.`, la barra final,
+los parámetros de seguimiento o `youtu.be` frente a `youtube.com`.
+
+El botón **Vista previa** es lo único del visor que sale a internet, y solo cuando lo pulsas: el servidor visita esa
+web (que verá su IP) para leer el título, la descripción, la imagen y datos como el autor o la fecha. No accede a
+direcciones de la red local y guarda el resultado en `.cache/previews/`. YouTube no siempre da la descripción y la
+duración de un vídeo; en ese caso salen el título, el canal y la miniatura.
 
 El punto rojo sobre el icono indica que el chat es un grupo.
 

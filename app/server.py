@@ -21,6 +21,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 import contacts
+import links
 import parser as wa
 from zips import open_zip
 
@@ -46,6 +47,7 @@ TYPES = {
 }
 CACHE_LIMIT = 2 << 30  # bytes of extracted media kept on disk
 THUMBS = threading.BoundedSemaphore(3)  # simultaneous ffmpeg runs
+PREVIEWS = threading.BoundedSemaphore(3)  # simultaneous link previews
 CSP = (
     "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
     "media-src 'self' blob:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
@@ -66,6 +68,9 @@ class Snapshot:
     gallery: list[dict] = field(
         default_factory=list
     )  # every attached file, newest first
+    links: list[dict] = field(
+        default_factory=list
+    )  # every time a link was sent, newest first
 
 
 class Store:
@@ -158,6 +163,22 @@ class Store:
             if m.member
         ]
         snap.gallery.sort(key=lambda g: g["ts"], reverse=True)
+        snap.links = [
+            {
+                "key": key,
+                "url": url,
+                "chat": c.id,
+                "title": snap.people.name(c.title),
+                "group": c.group,
+                **message_json(m, snap),
+            }
+            for c in chats
+            for m in c.messages
+            if m.type in ("text", "media")
+            # Once per message, even if the text repeats it.
+            for key, url in {links.key(u): u for u in links.find(m.text)}.items()
+        ]
+        snap.links.sort(key=lambda s: s["ts"], reverse=True)
         return snap
 
     def extract(self, token: str, transcode: bool) -> tuple[Path, str] | None:
@@ -372,6 +393,8 @@ class Handler(BaseHTTPRequestHandler):
         origin = urlsplit(self.headers.get("Origin") or "").netloc
         if not self._allowed() or origin != self.headers.get("Host"):
             return self._send(403, b"forbidden", "text/plain")
+        if self.path == "/api/preview":
+            return self._preview()
         if self.path != "/api/me":
             return self._send(404, b"not found", "text/plain")
         try:
@@ -385,6 +408,37 @@ class Handler(BaseHTTPRequestHandler):
             json.dumps(config, ensure_ascii=False, indent=2), "utf-8"
         )
         self._json({"ok": True})
+
+    def _preview(self):
+        """Fetches a page from the internet: only on request and only links in the chats."""
+        try:
+            size = min(int(self.headers.get("Content-Length") or 0), 1 << 16)
+            key = json.loads(self.rfile.read(size))["key"]
+            assert isinstance(key, str)
+        except (ValueError, KeyError, TypeError, AssertionError):
+            return self._json({"error": "bad request"}, 400)
+        url = next(
+            (s["url"] for s in self.store.current().links if s["key"] == key), None
+        )
+        if not url:
+            return self._json({"error": "not found"}, 404)
+        folder = self.store.cache.parent / "previews"
+        cached = folder / f"{hashlib.sha1(key.encode()).hexdigest()}.json"
+        try:
+            return self._json(json.loads(cached.read_text("utf-8")))
+        except (OSError, ValueError):
+            pass
+        try:
+            with PREVIEWS:
+                data = links.preview(url)
+        except links.ERRORS:
+            return self._json({"error": "no preview"}, 502)
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            cached.write_text(json.dumps(data), "utf-8")
+        except OSError:
+            pass  # it is only a cache
+        self._json(data)
 
     def _chats(self, query):
         snap = self.store.current()
@@ -487,25 +541,33 @@ class Handler(BaseHTTPRequestHandler):
         def number(name, default):
             return max(0, int(arg(name))) if arg(name).isdecimal() else default
 
-        items = self.store.current().gallery
-        if chat := arg("chat"):
-            items = [g for g in items if g["chat"] == chat]
-        if who := arg("from"):
-            items = [g for g in items if g["me"] == (who == "me")]
-        if q := arg("q").strip().casefold():
-            items = [
-                g
-                for g in items
-                if q
-                in f"{g['filename']}\n{g['text']}\n{g['title']}\n{g['sender']}".casefold()
-            ]
+        chat, who = arg("chat"), arg("from")
+        q = arg("q").strip().casefold()
+
+        def wanted(g):
+            if (chat and g["chat"] != chat) or (who and g["me"] != (who == "me")):
+                return False
+            name = g.get("filename") if "section" in g else g["url"]
+            return (
+                not q
+                or q in f"{name}\n{g['text']}\n{g['title']}\n{g['sender']}".casefold()
+            )
+
+        snap = self.store.current()
+        items = [g for g in snap.gallery if wanted(g)]
+        shares = [s for s in snap.links if wanted(s)]
         counts: dict[str, int] = {}
         for g in items:
             counts[g["section"]] = counts.get(g["section"], 0) + 1
-        if sec := arg("section"):
+        counts["link"] = len({s["key"] for s in shares})
+        sec, sort = arg("section"), arg("sort")
+        if sec == "link":  # its own view: one entry per link, not per file
+            items = links.group(shares, sort)
+        elif sec:
             items = [g for g in items if g["section"] == sec]
-        sort = arg("sort")
-        if sort == "old":
+        if sec == "link":
+            pass
+        elif sort == "old":
             items = items[::-1]
         elif sort in ("big", "small"):
             items = sorted(items, key=lambda g: g["size"], reverse=sort == "big")
@@ -513,7 +575,7 @@ class Handler(BaseHTTPRequestHandler):
         self._json(
             {
                 "total": len(items),
-                "bytes": sum(g["size"] for g in items),
+                "bytes": sum(g.get("size", 0) for g in items),
                 "counts": counts,
                 "items": items[offset : offset + limit],
             }

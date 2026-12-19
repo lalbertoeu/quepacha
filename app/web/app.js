@@ -390,7 +390,7 @@ function closeBox() { $('box').hidden = true; $('box').replaceChildren(); }
 
 /* ---------- media gallery ---------- */
 const SECTIONS = [['', 'Todo'], ['image', 'Fotos'], ['video', 'Vídeos'], ['gif', 'GIF'], ['audio', 'Audios'], ['pdf', 'PDF'],
-  ['file', 'Otros documentos'], ['sticker', 'Stickers'], ['contact', 'Contactos']];
+  ['file', 'Otros documentos'], ['sticker', 'Stickers'], ['contact', 'Contactos'], ['link', 'Enlaces']];
 const ICON = { audio: '🎤', pdf: '📕', file: '📄', contact: '👤', image: '📷', video: '🎥', gif: '🎞️', sticker: '🏷️' };
 let items = [], total = 0, sec = '', galSeq = 0, loading = false, stale = false;
 const bytes = n => {
@@ -412,14 +412,18 @@ async function loadGallery(reset, keep = 0) {
     total = r.total;
     if (reset) { items = []; $('gitems').replaceChildren(); if (!keep) $('gscroll').scrollTop = 0; }
     items.push(...r.items);
-    $('gitems').append(...r.items.map(tile));
-    $('gsum').textContent = `${total.toLocaleString('es')} archivos · ${bytes(r.bytes)}`;
+    const links = sec === 'link';
+    $('gitems').classList.toggle('links', links);
+    $('gitems').append(...r.items.map(links ? linkCard : tile));
+    $('gsum').textContent = links ? `${total.toLocaleString('es')} enlaces`
+      : `${total.toLocaleString('es')} archivos · ${bytes(r.bytes)}`;
     $('gend').className = total ? '' : 'none';
     $('gend').textContent = total ? '' : 'Sin resultados';
-    const sum = Object.values(r.counts).reduce((a, b) => a + b, 0);
+    // Links are not files: they stay out of "Todo".
+    const sum = Object.entries(r.counts).reduce((a, [k, n]) => k === 'link' ? a : a + n, 0);
     $('gsec').replaceChildren(...SECTIONS.filter(([k]) => !k || k === sec || r.counts[k]).map(([k, t]) => {
       const b = el('button', k === sec ? 'on' : '', `${t} ${(k ? r.counts[k] || 0 : sum).toLocaleString('es')}`);
-      b.onclick = () => { sec = k; loadGallery(true); };
+      b.onclick = () => setSection(k);
       return b;
     }));
   } finally {
@@ -450,6 +454,70 @@ function tile(x) {
     el('span', '', x.me ? 'Enviado por ti' : x.group ? 'De ' + who : 'Recibido'),
     name, el('span', '', `${new Date(x.ts).toLocaleDateString('es')} · ${bytes(x.size)}`)));
 }
+function setSection(k) {
+  sec = k;
+  // Links have no size; files are never shared "more".
+  const links = k === 'link';
+  for (const o of $('gsort').options) o.hidden = o.disabled = links ? ['big', 'small'].includes(o.value) : o.value === 'shared';
+  if ($('gsort').selectedOptions[0].disabled) $('gsort').value = 'new';
+  loadGallery(true);
+}
+
+/* ---------- links ---------- */
+const previews = new Map(); // survives the repaints of the live refresh
+function previewBox(p) {
+  const img = p.image && el('img');
+  if (img) { img.src = p.image; img.alt = ''; }
+  const text = p.description && el('p', 'clamp', p.description);
+  let more;
+  if (p.description.length > 300 || p.description.split('\n').length > 5) {
+    more = el('button', 'more', 'Ver más');
+    more.onclick = () => { more.textContent = text.classList.toggle('clamp') ? 'Ver más' : 'Ver menos'; };
+  }
+  return el('div', 'pv', img, el('b', '', p.title), p.details.length && el('small', '', p.details.join(' · ')) || null, text, more);
+}
+function linkCard(x) {
+  const a = el('a', 'url', x.url);
+  a.href = x.url; a.target = '_blank'; a.rel = 'noopener noreferrer';
+  let domain = x.url;
+  try { domain = new URL(x.url).hostname.replace(/^www\./, ''); } catch { /* keep the text */ }
+  const card = el('article', 'lcard', el('b', '', domain), a);
+  if (previews.has(x.key)) card.append(previewBox(previews.get(x.key)));
+  else {
+    const b = el('button', 'more', 'Vista previa');
+    b.title = 'Se conecta a la web del enlace';
+    b.onclick = async () => {
+      b.disabled = true; b.textContent = 'Cargando…';
+      try {
+        const r = await fetch('/api/preview', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ key: x.key }) });
+        if (!r.ok) throw new Error(r.status);
+        previews.set(x.key, await r.json());
+        b.replaceWith(previewBox(previews.get(x.key)));
+      } catch {
+        b.disabled = false; b.textContent = 'Sin vista previa · reintentar';
+      }
+    };
+    card.append(b);
+  }
+  const share = s => {
+    const who = s.me ? 'Tú' : s.sender;
+    const tag = el('span', 'src h' + hash(s.title), (s.group ? '👥 ' : '') + s.title);
+    const b = el('button', 'share', tag, el('span', '', `${who} · ${new Date(s.ts).toLocaleDateString('es')}`));
+    b.title = 'Ver en el chat';
+    b.onclick = () => goTo(s);
+    return b;
+  };
+  const n = x.shares.length, list = el('div', 'shares', ...x.shares.slice(0, 3).map(share));
+  if (n > 1) card.append(el('small', '', `Compartido ${n} veces`));
+  card.append(list);
+  if (n > 3) {
+    const more = el('button', 'more', `Ver los ${n} envíos`);
+    more.onclick = () => { list.append(...x.shares.slice(3).map(share)); more.remove(); };
+    card.append(more);
+  }
+  return card;
+}
+
 function fillChats() {
   const now = $('gchat').value;
   const opt = (v, t) => { const o = el('option', '', t); o.value = v; return o; };
@@ -461,7 +529,7 @@ function openGallery() {
   stop();
   document.body.classList.add('gal'); $('gallery').hidden = false;
   fillChats();
-  loadGallery(true);
+  setSection(''); // always the files first: links only on request
 }
 async function closeGallery() {
   document.body.classList.remove('gal'); $('gallery').hidden = true;
