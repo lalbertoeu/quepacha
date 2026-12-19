@@ -1,0 +1,15 @@
+# Private conversations: never commit
+*.zip
+*.zip.part
+originales/
+.cache/
+config.json
+contacts/
+whatsapp-contacts*.json
+
+.atl/
+__pycache__/
+.DS_Store
+*.vcf
+docker/data/
+docker/.env

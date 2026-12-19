@@ -1,0 +1,626 @@
+"""Local read-only viewer for WhatsApp exports. Standard library only."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import mimetypes
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import webbrowser
+import zipfile
+from dataclasses import dataclass, field
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, quote, unquote, urlsplit
+
+import contacts
+import parser as wa
+from zips import open_zip
+
+ROOT = Path(__file__).resolve().parent.parent
+WEB = Path(__file__).resolve().parent / "web"
+TYPES = {
+    "opus": "audio/ogg",
+    "ogg": "audio/ogg",
+    "m4a": "audio/mp4",
+    "mp4": "video/mp4",
+    "mov": "video/quicktime",
+    "webp": "image/webp",
+    "jpg": "image/jpeg",
+    "jpeg": "image/jpeg",
+    "png": "image/png",
+    "gif": "image/gif",
+    "pdf": "application/pdf",
+    "mp3": "audio/mpeg",
+    "webm": "video/webm",
+    "3gp": "video/3gpp",
+    "aac": "audio/aac",
+    "wav": "audio/wav",
+}
+CACHE_LIMIT = 2 << 30  # bytes of extracted media kept on disk
+THUMBS = threading.BoundedSemaphore(3)  # simultaneous ffmpeg runs
+CSP = (
+    "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
+    "media-src 'self' blob:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+)
+
+
+@dataclass
+class Snapshot:
+    version: str = ""
+    chats: dict[str, wa.Chat] = field(default_factory=dict)
+    me: str | None = None
+    errors: list[dict] = field(default_factory=list)
+    media: dict[str, tuple[Path, str, str]] = field(
+        default_factory=dict
+    )  # token -> zip, member, name
+    tokens: dict[tuple[str, str], str] = field(default_factory=dict)
+    people: contacts.Directory | None = None
+    gallery: list[dict] = field(
+        default_factory=list
+    )  # every attached file, newest first
+
+
+class Store:
+    def __init__(self, folder: Path):
+        self.folder = folder
+        self.cache = folder / ".cache" / "media"
+        self.config = folder / "config.json"
+        self.lock = threading.Lock()
+        self.snap = Snapshot()
+        shutil.rmtree(
+            self.cache, ignore_errors=True
+        )  # only holds files extracted from the zips
+
+    def _stat(self):
+        files = []
+        for p in sorted(self.folder.glob("*.zip")):
+            try:
+                st = p.stat()
+            except OSError:
+                continue
+            files.append((p, st.st_size, st.st_mtime_ns))
+        return files
+
+    def read_config(self) -> dict:
+        try:
+            data = json.loads(self.config.read_text("utf-8"))
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def current(self) -> Snapshot:
+        with self.lock:
+            files, me = self._stat(), self.read_config().get("me")
+            agenda = []
+            for f in sorted((self.folder / "contacts").glob("*.json")):
+                try:
+                    agenda.append(f.stat().st_mtime_ns)
+                except OSError:
+                    pass
+            sig = repr(([(p.name, s, t) for p, s, t in files], me, agenda))
+            version = hashlib.sha1(sig.encode()).hexdigest()[:12]
+            if version != self.snap.version:
+                self.snap = self._load(files, me, version)
+            return self.snap
+
+    def _load(self, files, me, version) -> Snapshot:
+        snap, exports = Snapshot(version), []
+        snap.people = contacts.Directory(self.folder)
+        for path, size, mtime in files:
+            try:
+                export = wa.read_export(path)
+            except (
+                zipfile.BadZipFile,
+                ValueError,
+                OSError,
+                RuntimeError,
+                NotImplementedError,
+            ) as exc:
+                # Typically a zip still being copied; its stat changes when it is complete.
+                snap.errors.append({"file": path.name, "error": str(exc)})
+                continue
+            exports.append(export)
+            if export.missing:
+                snap.errors.append(
+                    {
+                        "file": path.name,
+                        "error": f"faltan {export.missing} archivos; expórtalo de nuevo",
+                    }
+                )
+            for m in export.messages:
+                if m.member:
+                    token = hashlib.sha1(
+                        f"{path.name}\0{size}\0{mtime}\0{m.member}".encode()
+                    ).hexdigest()[:20]
+                    snap.media[token] = (path, m.member, m.filename)
+                    snap.tokens[(path.name, m.member)] = token
+        chats, snap.me = wa.build_chats(exports, me)
+        snap.chats = {c.id: c for c in chats}
+        snap.gallery = [
+            {
+                "chat": c.id,
+                "title": snap.people.name(c.title),
+                "group": c.group,
+                "zip": m.zip,
+                "section": section(m),
+                **message_json(m, snap),
+            }
+            for c in chats
+            for m in c.messages
+            if m.member
+        ]
+        snap.gallery.sort(key=lambda g: g["ts"], reverse=True)
+        return snap
+
+    def extract(self, token: str, transcode: bool) -> tuple[Path, str] | None:
+        entry = self.current().media.get(token)
+        if not entry:
+            return None
+        path, member, name = entry
+        ext = re.sub(r"[^a-z0-9]", "", name.rsplit(".", 1)[-1].lower())
+        target = self.cache / f"{token}.{ext}"
+        if target.exists():
+            target.touch()
+        else:
+            self.cache.mkdir(parents=True, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(dir=self.cache)
+            try:
+                with (
+                    os.fdopen(fd, "wb") as out,
+                    open_zip(path) as z,
+                    z.open(member) as src,
+                ):
+                    shutil.copyfileobj(src, out)
+                os.replace(tmp, target)
+            except BaseException:
+                Path(tmp).unlink(missing_ok=True)
+                raise
+            self._trim(target)
+        if transcode and ext in ("opus", "ogg", "amr"):
+            return self._m4a(target), name.rsplit(".", 1)[0] + ".m4a"
+        return target, name
+
+    def _trim(self, keep: Path):
+        """Drop the least recently used extracted files; the zips still have them."""
+        files = []
+        for f in self.cache.iterdir():
+            try:
+                st = f.stat()
+            except FileNotFoundError:
+                continue
+            files.append((st.st_mtime, st.st_size, f))
+        total = sum(size for _, size, _ in files)
+        for _, size, f in sorted(files):
+            if total <= CACHE_LIMIT:
+                break
+            if f != keep and f.suffix != ".thumb":
+                f.unlink(missing_ok=True)
+                total -= size
+
+    def thumb(self, token: str) -> Path | None:
+        """A frame of a video as JPEG."""
+        target, ffmpeg = self.cache / f"{token}.thumb", shutil.which("ffmpeg")
+        if target.exists() or not ffmpeg:
+            return target if target.exists() else None
+        with THUMBS:
+            found = self.extract(token, False)
+            if not found:
+                return None
+            fd, tmp = tempfile.mkstemp(dir=self.cache, suffix=".jpg")
+            os.close(fd)
+            for seek in (
+                "1",
+                "0",
+            ):  # first frames are often black; short clips have no second 1
+                subprocess.run(
+                    [
+                        ffmpeg,
+                        "-v",
+                        "error",
+                        "-y",
+                        "-ss",
+                        seek,
+                        "-i",
+                        str(found[0]),
+                        "-frames:v",
+                        "1",
+                        "-vf",
+                        "scale=320:-2",
+                        tmp,
+                    ],
+                    stdin=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                )
+                if os.path.getsize(tmp):
+                    break
+        if not os.path.getsize(tmp):
+            Path(tmp).unlink(missing_ok=True)
+            return None
+        os.replace(tmp, target)
+        return target
+
+    def _m4a(self, source: Path) -> Path:
+        target, ffmpeg = source.with_suffix(".m4a"), shutil.which("ffmpeg")
+        if target.exists() or not ffmpeg:
+            return target if target.exists() else source
+        fd, tmp = tempfile.mkstemp(dir=self.cache, suffix=".m4a")
+        os.close(fd)
+        done = subprocess.run(
+            [ffmpeg, "-v", "error", "-y", "-i", str(source), "-c:a", "aac", tmp],
+            stdin=subprocess.DEVNULL,
+            check=False,
+        )
+        if done.returncode:
+            Path(tmp).unlink(missing_ok=True)
+            return source
+        os.replace(tmp, target)
+        return target
+
+
+def photo_url(name: str | None, snap: Snapshot) -> str | None:
+    file = snap.people.photo(name)
+    return f"/avatar/{file}" if file else None
+
+
+def section(m: wa.Message) -> str:
+    return "pdf" if m.filename.lower().endswith(".pdf") else m.kind
+
+
+def message_json(m: wa.Message, snap: Snapshot) -> dict:
+    d = {
+        "id": m.id,
+        "ts": m.ts,
+        "sender": snap.people.name(m.sender),
+        "me": bool(snap.me) and m.sender == snap.me,
+        "type": m.type,
+        "text": m.text,
+    }
+    for k in ("kind", "filename"):
+        if getattr(m, k):
+            d[k] = getattr(m, k)
+    if m.digest:
+        d["size"] = m.digest[1]
+    if m.member:
+        d["url"] = "/media/" + snap.tokens[(m.zip, m.member)]
+    if m.edited:
+        d["edited"] = True
+    if m.deleted:
+        d["deleted"] = True
+    return d
+
+
+class Handler(BaseHTTPRequestHandler):
+    store: Store
+    hosts: frozenset[str] = frozenset({"127.0.0.1", "localhost"})
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):
+        pass
+
+    def _allowed(self) -> bool:
+        # Rejects DNS rebinding: other sites must not read the chats through this port.
+        host = (self.headers.get("Host") or "").rsplit(":", 1)[0].lower()
+        return host in self.hosts
+
+    def _send(self, code: int, body: bytes, ctype: str, extra: dict | None = None):
+        self.send_response(code)
+        headers = {
+            "Content-Type": ctype,
+            "Content-Length": str(len(body)),
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+            "Referrer-Policy": "no-referrer",
+            "Content-Security-Policy": CSP,
+            **(extra or {}),
+        }
+        for k, v in headers.items():
+            self.send_header(k, v)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _json(self, data, code=200):
+        self._send(
+            code,
+            json.dumps(data, ensure_ascii=False).encode(),
+            "application/json; charset=utf-8",
+        )
+
+    def do_HEAD(self):
+        self.do_GET()
+
+    def do_GET(self):
+        if not self._allowed():
+            return self._send(403, b"forbidden", "text/plain")
+        url = urlsplit(self.path)
+        path, query = unquote(url.path), parse_qs(url.query)
+        try:
+            if path == "/api/version":
+                return self._json({"version": self.store.current().version})
+            if path == "/api/chats":
+                return self._chats(query)
+            if path == "/api/search":
+                return self._search(query.get("q", [""])[0])
+            if path.startswith("/api/chat/"):
+                return self._chat(path[len("/api/chat/") :])
+            if path == "/api/gallery":
+                return self._gallery(query)
+            if path.startswith("/avatar/"):
+                return self._avatar(path[len("/avatar/") :])
+            if path.startswith("/media/"):
+                return self._media(path[len("/media/") :], query)
+            name = "index.html" if path == "/" else path[1:]
+            if name in ("index.html", "app.js", "style.css"):
+                ctype = mimetypes.guess_type(name)[0] or "text/plain"
+                return self._send(
+                    200, (WEB / name).read_bytes(), f"{ctype}; charset=utf-8"
+                )
+            self._send(404, b"not found", "text/plain")
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+
+    def do_POST(self):
+        origin = urlsplit(self.headers.get("Origin") or "").netloc
+        if not self._allowed() or origin != self.headers.get("Host"):
+            return self._send(403, b"forbidden", "text/plain")
+        if self.path != "/api/me":
+            return self._send(404, b"not found", "text/plain")
+        try:
+            size = min(int(self.headers.get("Content-Length") or 0), 4096)
+            me = json.loads(self.rfile.read(size))["me"]
+            assert isinstance(me, str) and me
+        except (ValueError, KeyError, TypeError, AssertionError):
+            return self._json({"error": "bad request"}, 400)
+        config = self.store.read_config() | {"me": me}
+        self.store.config.write_text(
+            json.dumps(config, ensure_ascii=False, indent=2), "utf-8"
+        )
+        self._json({"ok": True})
+
+    def _chats(self, query):
+        snap = self.store.current()
+        try:
+            seen = json.loads(query.get("seen", ["{}"])[0])
+        except ValueError:
+            seen = {}
+        out, people = [], set()
+        for c in snap.chats.values():
+            since = seen.get(c.id) if isinstance(seen, dict) else None
+            visible = [m for m in c.messages if m.type != "system"] or c.messages
+            unread = (
+                sum(m.sender != snap.me and m.ts > since for m in visible)
+                if isinstance(since, str)
+                else 0
+            )
+            people |= {m.sender for m in c.messages if m.sender and m.type != "system"}
+            out.append(
+                {
+                    "id": c.id,
+                    "title": snap.people.name(c.title),
+                    "group": c.group,
+                    "sources": c.sources,
+                    "photo": photo_url(c.contact, snap),
+                    "count": len(visible),
+                    "unread": unread,
+                    "last": message_json(visible[-1], snap),
+                }
+            )
+        self._json(
+            {
+                "version": snap.version,
+                "me": snap.me,
+                "people": sorted(people),
+                "chats": out,
+                "errors": snap.errors,
+            }
+        )
+
+    def _chat(self, chat_id):
+        snap = self.store.current()
+        chat = snap.chats.get(chat_id)
+        if not chat:
+            return self._json({"error": "not found"}, 404)
+        people = {m.sender for m in chat.messages if m.sender}
+        self._json(
+            {
+                "id": chat.id,
+                "title": snap.people.name(chat.title),
+                "group": chat.group,
+                "sources": chat.sources,
+                "photo": photo_url(chat.contact, snap),
+                "details": {} if chat.group else snap.people.details(chat.contact),
+                "photos": {
+                    snap.people.name(s): u
+                    for s in people
+                    if chat.group and (u := photo_url(s, snap))
+                },
+                "version": snap.version,
+                "messages": [message_json(m, snap) for m in chat.messages],
+            }
+        )
+
+    def _search(self, q):
+        snap, hits, q = self.store.current(), [], q.strip().casefold()
+        if len(q) >= 2:
+            for c in snap.chats.values():
+                for m in reversed(c.messages):
+                    if (
+                        m.type != "system"
+                        and q in f"{m.text}\n{m.filename or ''}".casefold()
+                    ):
+                        hits.append(
+                            {
+                                "chat": c.id,
+                                "title": snap.people.name(c.title),
+                                "group": c.group,
+                                "photo": photo_url(c.contact, snap),
+                                **message_json(m, snap),
+                            }
+                        )
+        hits.sort(key=lambda h: h["ts"], reverse=True)
+        self._json({"hits": hits[:100]})
+
+    def _avatar(self, name):
+        try:
+            if not re.fullmatch(r"[0-9a-f]{16}\.(?:jpg|png)", name):
+                raise FileNotFoundError
+            body = (self.store.folder / "contacts" / "photos" / name).read_bytes()
+        except OSError:
+            return self._send(404, b"not found", "text/plain")
+        self._send(
+            200, body, TYPES[name[-3:]], {"Cache-Control": "private, max-age=86400"}
+        )
+
+    def _gallery(self, query):
+        def arg(name, default=""):
+            return query.get(name, [default])[0]
+
+        def number(name, default):
+            return max(0, int(arg(name))) if arg(name).isdecimal() else default
+
+        items = self.store.current().gallery
+        if chat := arg("chat"):
+            items = [g for g in items if g["chat"] == chat]
+        if who := arg("from"):
+            items = [g for g in items if g["me"] == (who == "me")]
+        if q := arg("q").strip().casefold():
+            items = [
+                g
+                for g in items
+                if q
+                in f"{g['filename']}\n{g['text']}\n{g['title']}\n{g['sender']}".casefold()
+            ]
+        counts: dict[str, int] = {}
+        for g in items:
+            counts[g["section"]] = counts.get(g["section"], 0) + 1
+        if sec := arg("section"):
+            items = [g for g in items if g["section"] == sec]
+        sort = arg("sort")
+        if sort == "old":
+            items = items[::-1]
+        elif sort in ("big", "small"):
+            items = sorted(items, key=lambda g: g["size"], reverse=sort == "big")
+        offset, limit = number("offset", 0), min(number("limit", 120), 5000)
+        self._json(
+            {
+                "total": len(items),
+                "bytes": sum(g["size"] for g in items),
+                "counts": counts,
+                "items": items[offset : offset + limit],
+            }
+        )
+
+    def _media(self, token, query):
+        if "thumb" in query:
+            try:
+                file = self.store.thumb(token)
+                body = file.read_bytes() if file else None
+            except (OSError, KeyError, zipfile.BadZipFile):
+                body = None
+            if not body:
+                return self._send(404, b"not found", "text/plain")
+            return self._send(
+                200, body, "image/jpeg", {"Cache-Control": "private, max-age=86400"}
+            )
+        try:
+            found = self.store.extract(token, query.get("fmt") == ["m4a"])
+        except (OSError, KeyError, zipfile.BadZipFile):
+            found = None
+        if not found:
+            return self._send(404, b"not found", "text/plain")
+        file, name = found
+        ctype = TYPES.get(file.suffix[1:], "application/octet-stream")
+        inline = ctype != "application/octet-stream" and "dl" not in query
+        size, start, code = file.stat().st_size, 0, 200
+        end = size - 1
+        m = re.fullmatch(r"bytes=(\d*)-(\d*)", self.headers.get("Range") or "")
+        if m and (m[1] or m[2]):
+            start = int(m[1]) if m[1] else max(0, size - int(m[2]))
+            end = min(int(m[2]), size - 1) if m[1] and m[2] else size - 1
+            if start > end:
+                return self._send(
+                    416, b"", "text/plain", {"Content-Range": f"bytes */{size}"}
+                )
+            code = 206
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(end - start + 1))
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cache-Control", "private, max-age=86400")
+        disposition = "inline" if inline else "attachment"
+        self.send_header(
+            "Content-Disposition",
+            f"{disposition}; filename*=UTF-8''{quote(name, safe='')}",
+        )
+        if code == 206:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        self.end_headers()
+        if self.command == "HEAD":
+            return
+        with file.open("rb") as f:
+            f.seek(start)
+            left = end - start + 1
+            while left > 0 and (chunk := f.read(min(left, 1 << 18))):
+                self.wfile.write(chunk)
+                left -= len(chunk)
+
+
+class Server(ThreadingHTTPServer):
+    def handle_error(self, request, client_address):
+        # Browsers drop connections all the time while seeking media.
+        if not isinstance(sys.exc_info()[1], ConnectionError):
+            super().handle_error(request, client_address)
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        description="Visor offline de exportaciones de WhatsApp"
+    )
+    ap.add_argument("folder", nargs="?", type=Path, default=ROOT)
+    ap.add_argument("--port", type=int, default=8377)
+    ap.add_argument("--no-browser", action="store_true")
+    ap.add_argument(
+        "--bind",
+        default="127.0.0.1",
+        help="address to listen on (0.0.0.0 inside Docker)",
+    )
+    ap.add_argument(
+        "--allow-host",
+        action="append",
+        default=[],
+        help="extra Host header accepted, e.g. the server's LAN IP or name (repeatable)",
+    )
+    args = ap.parse_args()
+    Handler.hosts = Handler.hosts | {
+        h.strip().lower() for h in args.allow_host if h.strip()
+    }
+    url = f"http://127.0.0.1:{args.port}/"
+    try:
+        server = Server((args.bind, args.port), Handler)
+    except OSError:
+        print(f"El puerto {args.port} ya está en uso; abro {url}")
+        if not args.no_browser:
+            webbrowser.open(url)
+        return
+    Handler.store = Store(args.folder.resolve())
+    print(f"Quepacha en {url}  (Ctrl+C para salir)", flush=True)
+    if not args.no_browser:
+        webbrowser.open(url)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,16 @@
+# From this folder: cp .env.example .env && docker compose up -d --build
+# Zips, contacts/ and config.json live in ./data. The viewer has NO login: see the README.
+services:
+  quepacha:
+    build: ..
+    image: quepacha:local
+    container_name: quepacha
+    restart: unless-stopped
+    user: "${PUID:-1000}:${PGID:-1000}"
+    ports:
+      - "8377:8377"
+    volumes:
+      - ./data:/data
+    # Host names accepted besides localhost (DNS-rebinding guard): LAN IP, LAN name, public name
+    command: ["--allow-host", "${QP_HOST_IP:-}", "--allow-host", "${QP_HOST_NAME:-}",
+              "--allow-host", "${QP_PUBLIC_HOST:-}"]

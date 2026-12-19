@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Quepacha</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M4 28l2-7a12 12 0 1 1 5 5z' fill='%2300a884'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div id="app">
+  <aside id="side">
+    <header class="bar">
+      <nav class="tabs"><button class="on">Chats</button><button data-open="gallery">Multimedia</button></nav>
+      <button id="theme" class="icon" title="Cambiar tema" aria-label="Cambiar tema"></button>
+      <button id="settings" class="icon" title="¿Quién soy yo?" aria-label="¿Quién soy yo?"></button>
+    </header>
+    <div class="search"><input id="q" type="search" placeholder="Buscar un chat o mensaje" aria-label="Buscar un chat o mensaje"></div>
+    <div id="errors"></div>
+    <div id="list"></div>
+  </aside>
+  <main id="main">
+    <div id="empty"><p>Selecciona un chat</p><small>Deja tus zip exportados en la carpeta y aparecerán aquí solos.</small></div>
+    <section id="chat" hidden>
+      <header class="bar">
+        <button id="back" class="icon" aria-label="Volver"></button>
+        <button id="head" title="Info. del chat"></button>
+        <input id="jump" type="date" title="Ir a una fecha" aria-label="Ir a una fecha">
+        <button id="find" class="icon" title="Buscar en el chat" aria-label="Buscar en el chat"></button>
+      </header>
+      <div id="findbar" hidden>
+        <input id="fq" type="search" placeholder="Buscar en este chat" aria-label="Buscar en este chat">
+        <span id="fcount"></span>
+        <button id="fprev" class="icon" aria-label="Resultado anterior"></button>
+        <button id="fnext" class="icon" aria-label="Resultado siguiente"></button>
+      </div>
+      <div id="wrap">
+        <div id="float" class="day" hidden><span></span></div>
+        <div id="msgs" tabindex="0"></div>
+        <button id="down" class="icon" aria-label="Ir al final" hidden></button>
+      </div>
+      <footer>Chat exportado · solo lectura</footer>
+    </section>
+  </main>
+  <aside id="info" hidden></aside>
+  <section id="gallery" hidden>
+    <header class="bar">
+      <nav class="tabs"><button data-open="chats">Chats</button><button class="on">Multimedia</button></nav>
+      <span id="gsum"></span>
+    </header>
+    <div class="gbar">
+      <div id="gsec"></div>
+      <div class="gopt">
+        <select id="gsort" aria-label="Ordenar">
+          <option value="new">Más recientes</option><option value="old">Más antiguos</option>
+          <option value="big">Mayor tamaño</option><option value="small">Menor tamaño</option>
+        </select>
+        <select id="gchat" aria-label="Chat de origen"></select>
+        <select id="gfrom" aria-label="Enviado por">
+          <option value="">Enviados y recibidos</option><option value="me">Enviados por mí</option><option value="them">Recibidos</option>
+        </select>
+        <input id="gq" type="search" placeholder="Buscar por nombre u origen" aria-label="Buscar por nombre u origen">
+      </div>
+    </div>
+    <div id="gscroll"><div id="gitems"></div><div id="gend"></div></div>
+  </section>
+</div>
+<div id="box" hidden></div>
+<dialog id="dlg"></dialog>
+<script src="/app.js"></script>
+</body>
+</html>
