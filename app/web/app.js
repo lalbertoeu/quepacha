@@ -405,7 +405,7 @@ async function loadGallery(reset, keep = 0) {
   loading = true;
   const seq = ++galSeq;
   const p = new URLSearchParams({ section: sec, sort: $('gsort').value, chat: $('gchat').value, from: $('gfrom').value,
-    q: $('gq').value, offset: reset ? 0 : items.length, limit: Math.max(120, keep) });
+    q: $('gq').value, group: $('ggroup').checked && sec !== 'link' ? 1 : '', offset: reset ? 0 : items.length, limit: Math.max(120, keep) });
   try {
     const r = await api('/api/gallery?' + p);
     if (seq !== galSeq) return;
@@ -416,7 +416,7 @@ async function loadGallery(reset, keep = 0) {
     $('gitems').classList.toggle('links', links);
     $('gitems').append(...r.items.map(links ? linkCard : tile));
     $('gsum').textContent = links ? `${total.toLocaleString('es')} enlaces`
-      : `${total.toLocaleString('es')} archivos · ${bytes(r.bytes)}`;
+      : `${total.toLocaleString('es')} ${$('ggroup').checked ? 'archivos distintos' : 'archivos'} · ${bytes(r.bytes)}`;
     $('gend').className = total ? '' : 'none';
     $('gend').textContent = total ? '' : 'Sin resultados';
     // Links are not files: they stay out of "Todo".
@@ -435,30 +435,50 @@ async function loadGallery(reset, keep = 0) {
 function tile(x) {
   const opens = x.section === 'pdf' || x.section === 'file' || x.section === 'contact';
   const pic = el(opens ? 'a' : 'button', 'pic' + (x.kind === 'sticker' ? ' st' : ''));
-  pic.append(el('div', 'big', ICON[x.section] || '📄', el('small', '', isVisual(x) || x.kind === 'sticker' ? '' : x.filename)));
+  const big = el('div', 'big', ICON[x.section] || '📄', el('small', '', isVisual(x) || x.kind === 'sticker' ? '' : x.filename));
+  pic.append(big);
   if (opens) { pic.href = x.url; pic.target = '_blank'; pic.rel = 'noopener'; }
   else pic.onclick = () => lightbox(x, items.filter(y => isVisual(y) || y.kind === 'audio' || y.kind === 'sticker'));
   if (isVisual(x) || x.kind === 'sticker') {
-    const i = el('img'); i.loading = 'lazy'; i.alt = x.filename; i.src = x.url + (isStill(x) ? '' : '?thumb=1');
-    i.onerror = () => i.remove(); // leaves the icon behind
+    // The small copy is cached on the server; the original only if it cannot make one.
+    const i = el('img'); i.loading = 'lazy'; i.alt = x.filename; i.src = x.url + '?thumb=1';
+    i.onload = () => { big.hidden = true; }; // transparent pictures must not show the icon through
+    i.onerror = () => {
+      i.onerror = () => i.remove(); // leaves the icon behind
+      if (isStill(x) || x.kind === 'sticker') i.src = x.url; else i.remove();
+    };
     pic.append(i);
     if (!isStill(x)) pic.append(el('span', 'play', svg(PLAY)));
+  }
+  const name = el('span', '', x.filename);
+  name.title = x.filename;
+  const date = el('span', '', `${new Date(x.ts).toLocaleDateString('es')} · ${bytes(x.size)}`);
+  if (x.shares) {  // grouped: the same file, with every chat it went to
+    const n = x.shares.length, list = el('div', 'shares', ...x.shares.slice(0, 2).map(shareTag));
+    const more = n > 2 ? el('button', 'more', `Ver los ${n} chats`) : null;
+    if (more) more.onclick = () => { list.append(...x.shares.slice(2).map(shareTag)); more.remove(); };
+    return el('div', 'tile', pic, el('div', 'cap', name, date, n > 1 ? el('b', '', `En ${n} chats`) : '', list, more));
   }
   const who = x.me ? 'Tú' : x.sender;
   const src = el('button', 'src h' + hash(x.title), (x.group ? '👥 ' : '') + x.title);
   src.title = `Ver en el chat «${x.title}»\nEnviado por: ${who}\nArchivo: ${x.zip}`;
   src.onclick = () => goTo(x);
-  const name = el('span', '', x.filename);
-  name.title = x.filename;
   return el('div', 'tile', pic, el('div', 'cap', src,
-    el('span', '', x.me ? 'Enviado por ti' : x.group ? 'De ' + who : 'Recibido'),
-    name, el('span', '', `${new Date(x.ts).toLocaleDateString('es')} · ${bytes(x.size)}`)));
+    el('span', '', x.me ? 'Enviado por ti' : x.group ? 'De ' + who : 'Recibido'), name, date));
+}
+function shareTag(s) {
+  const who = s.me ? 'Tú' : s.sender;
+  const b = el('button', 'src h' + hash(s.title), (s.group ? '👥 ' : '') + s.title);
+  b.title = `Ver en el chat «${s.title}»\nEnviado por: ${who} · ${new Date(s.ts).toLocaleDateString('es')}\nArchivo: ${s.zip}`;
+  b.onclick = () => goTo(s);
+  return b;
 }
 function setSection(k) {
   sec = k;
   // Links have no size; files are never shared "more".
   const links = k === 'link';
-  for (const o of $('gsort').options) o.hidden = o.disabled = links ? ['big', 'small'].includes(o.value) : o.value === 'shared';
+  $('gmerge').hidden = links;
+  for (const o of $('gsort').options) o.hidden = o.disabled = links ? ['big', 'small'].includes(o.value) : o.value === 'shared' && !$('ggroup').checked;
   if ($('gsort').selectedOptions[0].disabled) $('gsort').value = 'new';
   loadGallery(true);
 }
@@ -547,8 +567,8 @@ function renderInfo() {
   const sec = (t, ...k) => el('section', '', el('h3', '', t), ...k);
   const grid = el('div', 'grid', ...vis.slice(0, 60).map(m => {
     const still = m.kind === 'image' || /\.gif$/i.test(m.filename), n = el(still ? 'img' : 'video');
-    n.src = m.url + (still ? '' : '#t=0.1');
-    if (still) { n.loading = 'lazy'; n.alt = ''; } else { n.preload = 'metadata'; n.muted = true; }
+    n.src = still ? m.url + '?thumb=1' : m.url + '#t=0.1';
+    if (still) { n.loading = 'lazy'; n.alt = ''; n.onerror = () => { n.onerror = null; n.src = m.url; }; } else { n.preload = 'metadata'; n.muted = true; }
     const b = el('button', '', n); b.setAttribute('aria-label', KIND[m.kind]); b.onclick = () => lightbox(m); return b;
   }));
   const jump = ([m, t]) => { const b = el('button', 'lk', t); b.title = 'Ver en el chat'; b.onclick = () => show(m.id); return b; };
@@ -632,6 +652,8 @@ async function poll() {
 /* ---------- events ---------- */
 for (const b of document.querySelectorAll('[data-open]')) b.onclick = () => b.dataset.open === 'gallery' ? openGallery() : closeGallery();
 for (const id of ['gsort', 'gchat', 'gfrom']) $(id).onchange = () => loadGallery(true);
+$('ggroup').checked = store.get('group', false);
+$('ggroup').onchange = () => { store.set('group', $('ggroup').checked); setSection(sec); };
 let typing;
 $('gq').oninput = () => { clearTimeout(typing); typing = setTimeout(() => loadGallery(true), 200); };
 new IntersectionObserver(e => { if (e[0].isIntersecting && !$('gallery').hidden && items.length && items.length < total) loadGallery(false); },

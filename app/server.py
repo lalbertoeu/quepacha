@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import functools
 import hashlib
 import json
 import mimetypes
@@ -21,6 +22,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 import contacts
+import gallery
 import links
 import parser as wa
 from zips import open_zip
@@ -48,6 +50,8 @@ TYPES = {
 CACHE_LIMIT = 2 << 30  # bytes of extracted media kept on disk
 THUMBS = threading.BoundedSemaphore(3)  # simultaneous ffmpeg runs
 PREVIEWS = threading.BoundedSemaphore(3)  # simultaneous link previews
+THUMB_PX = 420  # longest side: sharp on a 2x screen, still tiny on disk
+THUMB_LIMIT = 3 << 30  # bytes of thumbnails kept; they live in .cache/thumbs
 CSP = (
     "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
     "media-src 'self' blob:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
@@ -77,12 +81,16 @@ class Store:
     def __init__(self, folder: Path):
         self.folder = folder
         self.cache = folder / ".cache" / "media"
+        self.thumbs = folder / ".cache" / "thumbs"  # unlike media, kept across runs
+        self.made = 0
         self.config = folder / "config.json"
         self.lock = threading.Lock()
         self.snap = Snapshot()
         shutil.rmtree(
             self.cache, ignore_errors=True
         )  # only holds files extracted from the zips
+        for f in self.thumbs.glob("tmp*"):  # left by an interrupted run
+            f.unlink(missing_ok=True)
 
     def _stat(self):
         files = []
@@ -156,6 +164,7 @@ class Store:
                 "group": c.group,
                 "zip": m.zip,
                 "section": section(m),
+                "crc": m.digest[0] if m.digest else 0,
                 **message_json(m, snap),
             }
             for c in chats
@@ -209,10 +218,10 @@ class Store:
             return self._m4a(target), name.rsplit(".", 1)[0] + ".m4a"
         return target, name
 
-    def _trim(self, keep: Path):
-        """Drop the least recently used extracted files; the zips still have them."""
+    def _trim(self, keep: Path, folder: Path | None = None, limit: int = CACHE_LIMIT):
+        """Drop the least recently used files; the zips still have them."""
         files = []
-        for f in self.cache.iterdir():
+        for f in (folder or self.cache).iterdir():
             try:
                 st = f.stat()
             except FileNotFoundError:
@@ -220,54 +229,114 @@ class Store:
             files.append((st.st_mtime, st.st_size, f))
         total = sum(size for _, size, _ in files)
         for _, size, f in sorted(files):
-            if total <= CACHE_LIMIT:
+            if total <= limit:
                 break
-            if f != keep and f.suffix != ".thumb":
+            if f != keep:
                 f.unlink(missing_ok=True)
                 total -= size
 
     def thumb(self, token: str) -> Path | None:
-        """A frame of a video as JPEG."""
-        target, ffmpeg = self.cache / f"{token}.thumb", shutil.which("ffmpeg")
-        if target.exists() or not ffmpeg:
-            return target if target.exists() else None
+        """A small picture of an image, sticker, GIF or video, kept on disk for good.
+
+        Tokens only change when their zip does, so the pictures survive restarts and the
+        big originals are read from the zip once, not every time the grid is shown.
+        """
+        entry, ffmpeg = self.current().media.get(token), shutil.which("ffmpeg")
+        if not entry or not ffmpeg:
+            return None
+        name = entry[2]
+        ext = re.sub(r"[^a-z0-9]", "", name.rsplit(".", 1)[-1].lower())
+        kind = wa.kind_of(name)
+        if kind not in ("image", "sticker", "gif", "video"):
+            return None
+        alpha = ext in ("png", "webp", "gif")  # may be transparent: keep it
+        ending = ("webp" if webp(ffmpeg) else "png") if alpha else "jpg"
+        target = self.thumbs / f"{token}.{ending}"
+        failed = self.thumbs / f"{token}.none"  # do not try a HEIC again and again
+        for f in (target, failed):
+            if f.exists():
+                f.touch()
+                return target if f is target else None
         with THUMBS:
-            found = self.extract(token, False)
-            if not found:
-                return None
-            fd, tmp = tempfile.mkstemp(dir=self.cache, suffix=".jpg")
-            os.close(fd)
-            for seek in (
-                "1",
-                "0",
-            ):  # first frames are often black; short clips have no second 1
+            if target.exists():
+                return target
+            self.thumbs.mkdir(parents=True, exist_ok=True)
+            extracted = self.cache / f"{token}.{ext}"
+            fd, scratch = tempfile.mkstemp(
+                dir=self.thumbs, prefix="tmp", suffix=f".{ext}"
+            )
+            fd2, out = tempfile.mkstemp(
+                dir=self.thumbs, prefix="tmp", suffix=target.suffix
+            )
+            os.close(fd2)
+            try:
+                path, member, _ = entry
+                with os.fdopen(fd, "wb") as tmp:
+                    if extracted.exists():
+                        with extracted.open("rb") as done:
+                            shutil.copyfileobj(done, tmp)
+                    else:
+                        with open_zip(path) as z, z.open(member) as src:
+                            shutil.copyfileobj(src, tmp)
+                if not self._scale(
+                    ffmpeg,
+                    scratch,
+                    out,
+                    video=not alpha and kind in ("video", "gif"),
+                ):
+                    Path(out).unlink(missing_ok=True)
+                    failed.touch()
+                    return None
+                os.replace(out, target)
+            except (OSError, KeyError, zipfile.BadZipFile):
+                Path(out).unlink(missing_ok=True)
+                raise
+            finally:
+                Path(scratch).unlink(missing_ok=True)
+            self.made += 1
+            if self.made % 100 == 1:
+                self._trim(target, self.thumbs, THUMB_LIMIT)
+        return target
+
+    @staticmethod
+    def _scale(ffmpeg: str, source: str, out: str, video: bool) -> bool:
+        """Fit the picture in THUMB_PX; never enlarge. Best quality that stays small."""
+        fit = f"scale='min({THUMB_PX},iw)':'min({THUMB_PX},ih)':force_original_aspect_ratio=decrease:force_divisible_by=2"
+        codec = ["-q:v", "3"]
+        if out.endswith(".webp"):
+            codec = ["-c:v", "libwebp", "-quality", "82"]
+        # First frames of a clip are often black; short clips have no second 1.
+        # (A still picture must not be given -ss: JPEGs then produce nothing.)
+        for seek in (["-ss", "1"], ["-ss", "0"]) if video else ([],):
+            try:
                 subprocess.run(
                     [
                         ffmpeg,
                         "-v",
                         "error",
                         "-y",
-                        "-ss",
-                        seek,
+                        "-protocol_whitelist",
+                        "file",  # a crafted "photo" must not make ffmpeg open URLs
+                        *seek,
                         "-i",
-                        str(found[0]),
+                        source,
                         "-frames:v",
                         "1",
                         "-vf",
-                        "scale=320:-2",
-                        tmp,
+                        fit,
+                        *codec,
+                        out,
                     ],
                     stdin=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     check=False,
+                    timeout=90,
                 )
-                if os.path.getsize(tmp):
-                    break
-        if not os.path.getsize(tmp):
-            Path(tmp).unlink(missing_ok=True)
-            return None
-        os.replace(tmp, target)
-        return target
+            except subprocess.TimeoutExpired:
+                return False
+            if os.path.getsize(out):
+                return True
+        return False
 
     def _m4a(self, source: Path) -> Path:
         target, ffmpeg = source.with_suffix(".m4a"), shutil.which("ffmpeg")
@@ -276,7 +345,19 @@ class Store:
         fd, tmp = tempfile.mkstemp(dir=self.cache, suffix=".m4a")
         os.close(fd)
         done = subprocess.run(
-            [ffmpeg, "-v", "error", "-y", "-i", str(source), "-c:a", "aac", tmp],
+            [
+                ffmpeg,
+                "-v",
+                "error",
+                "-y",
+                "-protocol_whitelist",
+                "file",
+                "-i",
+                str(source),
+                "-c:a",
+                "aac",
+                tmp,
+            ],
             stdin=subprocess.DEVNULL,
             check=False,
         )
@@ -285,6 +366,19 @@ class Store:
             return source
         os.replace(tmp, target)
         return target
+
+
+@functools.lru_cache(maxsize=None)
+def webp(ffmpeg: str) -> bool:
+    """Some builds of ffmpeg (Homebrew's) cannot write WebP; transparent pictures then go as PNG."""
+    done = subprocess.run(
+        [ffmpeg, "-hide_banner", "-encoders"],
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+        check=False,
+    )
+    return "libwebp" in done.stdout
 
 
 def photo_url(name: str | None, snap: Snapshot) -> str | None:
@@ -561,12 +655,21 @@ class Handler(BaseHTTPRequestHandler):
             counts[g["section"]] = counts.get(g["section"], 0) + 1
         counts["link"] = len({s["key"] for s in shares})
         sec, sort = arg("section"), arg("sort")
+        merged = arg("group") == "1" and sec != "link"
+        if merged:  # the same file sent in several chats, once
+            items = gallery.group_files(items)
+            counts = {}
+            for g in items:
+                counts[g["section"]] = counts.get(g["section"], 0) + 1
+            counts["link"] = len({s["key"] for s in shares})
         if sec == "link":  # its own view: one entry per link, not per file
             items = links.group(shares, sort)
         elif sec:
             items = [g for g in items if g["section"] == sec]
         if sec == "link":
             pass
+        elif merged:
+            items = gallery.sort_groups(items, sort)
         elif sort == "old":
             items = items[::-1]
         elif sort in ("big", "small"):
@@ -591,7 +694,10 @@ class Handler(BaseHTTPRequestHandler):
             if not body:
                 return self._send(404, b"not found", "text/plain")
             return self._send(
-                200, body, "image/jpeg", {"Cache-Control": "private, max-age=86400"}
+                200,
+                body,
+                TYPES[file.suffix[1:]],
+                {"Cache-Control": "private, max-age=2592000, immutable"},
             )
         try:
             found = self.store.extract(token, query.get("fmt") == ["m4a"])

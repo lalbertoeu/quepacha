@@ -115,6 +115,9 @@ dialog .ok{background:var(--accent);color:#fff;border-radius:20px;padding:8px 22
 #gsec,.gopt{display:flex;gap:8px;flex-wrap:wrap}
 #gsec button{border:1px solid var(--line);border-radius:16px;padding:4px 13px;color:var(--soft)}
 #gsec button.on{background:var(--accent);border-color:var(--accent);color:#fff}
+.gopt #gmerge input{flex:none;min-width:0;width:auto}
+#gmerge{display:flex;gap:6px;align-items:center;color:var(--soft);white-space:nowrap}
+.tile .cap b{color:var(--text);font-weight:500}.tile .shares{display:grid;gap:4px;justify-items:start;min-width:0}
 .gopt select{background:var(--bg);border:0;border-radius:8px;padding:8px 10px;max-width:260px;min-width:0}.gopt input{flex:1;min-width:180px;width:auto!important}
 #gscroll{flex:1;min-height:0;overflow:auto;padding:14px}
 #gitems{display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:12px}

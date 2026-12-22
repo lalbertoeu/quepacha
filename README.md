@@ -34,6 +34,14 @@ otros documentos, stickers, contactos), por chat, por enviados o recibidos y por
 La etiqueta de color indica el chat o grupo de origen (👥); al pulsarla se abre el mensaje. El zip de origen aparece al
 pasar el ratón por la etiqueta o al abrir el archivo. Las miniaturas de vídeo necesitan `ffmpeg`.
 
+La casilla **Agrupar iguales** muestra una sola vez los archivos idénticos (mismo contenido) enviados en varios chats, con las
+etiquetas de todos los chats donde estaban, como en Enlaces. Sin marcar, se ve cada envío por separado. Se recuerda la
+elección, y con ella activa se puede ordenar por «más compartidos».
+
+Las miniaturas se crean una vez, de hasta 420 px (JPEG de calidad alta; WebP o PNG si la imagen puede tener transparencia,
+como stickers y bitmojis) y se guardan en `.cache/thumbs/` hasta 3 GB. Sobreviven a los reinicios, así que el visor no
+vuelve a leer los originales de los zip para enseñar la cuadrícula. Si `ffmpeg` no puede crear una, se usa el original.
+
 La sección **Enlaces** reúne las direcciones enviadas en los chats. Cada una sale una sola vez, con quién la envió,
 en qué chats y cuándo; se puede ordenar por «más compartidos». Se ignoran diferencias como `www.`, la barra final,
 los parámetros de seguimiento o `youtu.be` frente a `youtube.com`.
@@ -74,7 +82,8 @@ Contactos (en ella: Archivo › Exportar › Exportar vCard) y sustituye a las a
 - Los zip de más de 4 GB del iPhone traen el índice incompleto; el visor recupera lo que falta sin modificarlos.
   `Convertir zips grandes.command` los reescribe como Zip64 válidos (los abre cualquier programa) tras verificarlos, y
   guarda el original en `originales/`, que el visor no lee.
-- `.cache/` contiene archivos extraídos de los zip; se vacía al arrancar y se limita a 2 GB.
+- `.cache/media/` contiene archivos extraídos de los zip; se vacía al arrancar y se limita a 2 GB. `.cache/thumbs/` guarda
+  las miniaturas y no se vacía.
 - `.gitignore` excluye zips, caché y configuración: son conversaciones privadas.
 - Los audios `.opus` se convierten con `ffmpeg` (si está instalado) solo cuando el navegador no los admite.
 
